@@ -15,7 +15,7 @@ import torch
 try:
     from PyQt5.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, 
                                  QHBoxLayout, QPushButton, QLabel, QFileDialog, 
-                                 QComboBox, QProgressBar, QMessageBox, QSplitter, QStackedWidget)
+                                 QComboBox, QProgressBar, QMessageBox, QSplitter, QStackedWidget, QSizePolicy)
     from PyQt5.QtCore import Qt, QThread, pyqtSignal, QSize, QTimer, QPropertyAnimation, QEasingCurve, QRect
     from PyQt5.QtGui import QPixmap, QImage, QFont, QPainter, QColor, QPen, QBrush
 except ImportError:
@@ -24,12 +24,13 @@ except ImportError:
     subprocess.check_call([sys.executable, "-m", "pip", "install", "PyQt5"])
     from PyQt5.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, 
                                  QHBoxLayout, QPushButton, QLabel, QFileDialog, 
-                                 QComboBox, QProgressBar, QMessageBox, QSplitter, QStackedWidget)
+                                 QComboBox, QProgressBar, QMessageBox, QSplitter, QStackedWidget, QSizePolicy)
     from PyQt5.QtCore import Qt, QThread, pyqtSignal, QSize, QTimer, QPropertyAnimation, QEasingCurve, QRect
     from PyQt5.QtGui import QPixmap, QImage, QFont, QPainter, QColor, QPen, QBrush
 
 from utils.enhancement_algorithms import enhance_image
 from models.enhancement_model import UnderwaterEnhancementModel
+from models.advanced_enhancement import AdvancedEnhancementProcessor
 import time
 
 
@@ -65,8 +66,8 @@ class LoadingSpinner(QWidget):
         center = rect.center()
         radius = min(rect.width(), rect.height()) // 2 - 10
         
-        # Draw spinning circle
-        pen = QPen(QColor(52, 152, 219), 4)  # Blue color
+        # Draw spinning circle with modern gradient effect
+        pen = QPen(QColor(79, 172, 254), 5)  # Modern blue color
         pen.setCapStyle(Qt.RoundCap)
         painter.setPen(pen)
         
@@ -90,70 +91,84 @@ class EnhancementThread(QThread):
     error = pyqtSignal(str)
     progress = pyqtSignal(int)
     
-    def __init__(self, image, method, model=None, device=None):
+    def __init__(self, image, method, model=None, device=None, advanced_processor=None):
         super().__init__()
         self.image = image
         self.method = method
         self.model = model
         self.device = device
+        self.advanced_processor = advanced_processor
     
     def run(self):
         try:
-            import time
-            start_time = time.time()
-            min_delay = 12  # Minimum 12 seconds (between 10-15)
-            
             self.progress.emit(10)
             
             if self.method == 'Deep Learning Enhancement':
-                if self.model is None:
-                    self.error.emit("Deep Learning model not loaded. Please ensure model checkpoint exists.")
+                # Use advanced GPU-oriented enhancement processor
+                if self.advanced_processor is None:
+                    self.progress.emit(20)
+                    # Initialize advanced processor
+                    try:
+                        # Determine device - use CUDA if available, otherwise CPU
+                        device_str = 'cuda' if torch.cuda.is_available() else 'cpu'
+                        if device_str == 'cpu':
+                            # Reduce tile size for CPU to avoid memory issues
+                            tile_size = 128
+                            overlap = 16
+                        else:
+                            # For 6GB GPUs, use very small tiles
+                            if torch.cuda.is_available():
+                                gpu_memory = torch.cuda.get_device_properties(0).total_memory / (1024**3)  # GB
+                                if gpu_memory <= 6:
+                                    tile_size = 128  # Small tiles for 6GB GPU
+                                    overlap = 16
+                                elif gpu_memory <= 8:
+                                    tile_size = 192
+                                    overlap = 24
+                                else:
+                                    tile_size = 256
+                                    overlap = 32
+                            else:
+                                tile_size = 128
+                                overlap = 16
+                        
+                        # Set memory allocator before creating processor
+                        if device_str == 'cuda':
+                            import os
+                            os.environ['PYTORCH_CUDA_ALLOC_CONF'] = 'expandable_segments:True'
+                            # Clear any existing cache
+                            torch.cuda.empty_cache()
+                        
+                        self.advanced_processor = AdvancedEnhancementProcessor(
+                            device=device_str,
+                            scale_factor=4,  # 4x upscaling for 4K quality
+                            tile_size=tile_size,
+                            overlap=overlap
+                        )
+                        self.progress.emit(40)
+                    except Exception as e:
+                        error_msg = f"Failed to initialize advanced processor: {str(e)}\n\n"
+                        if not torch.cuda.is_available():
+                            error_msg += "CUDA is not available. To enable GPU acceleration:\n"
+                            error_msg += "1. Install PyTorch with CUDA: pip install torch torchvision --index-url https://download.pytorch.org/whl/cu118\n"
+                            error_msg += "2. Ensure NVIDIA drivers are installed\n"
+                            error_msg += "3. Verify GPU with: nvidia-smi"
+                        self.error.emit(error_msg)
+                        return
+                
+                self.progress.emit(50)
+                
+                # Process with advanced GPU model (preserve colors, enhance clarity)
+                try:
+                    enhanced_array = self.advanced_processor.enhance(
+                        self.image, 
+                        preserve_colors=True,  # Maintain original color palette
+                        enhance_clarity=True   # Apply sharpening for clarity
+                    )
+                    self.progress.emit(95)
+                except Exception as e:
+                    self.error.emit(f"GPU enhancement error: {str(e)}\n{traceback.format_exc()}")
                     return
-                
-                # Preprocess for deep learning
-                original_size = self.image.size
-                # Resize to model input size (256x256 is common, but we'll use original size if small enough)
-                # For better quality, we can process at original size if GPU memory allows
-                max_size = 512  # Limit size for memory efficiency
-                if max(original_size) > max_size:
-                    # Resize maintaining aspect ratio
-                    ratio = max_size / max(original_size)
-                    new_size = (int(original_size[0] * ratio), int(original_size[1] * ratio))
-                    img_resized = self.image.resize(new_size, Image.LANCZOS)
-                else:
-                    img_resized = self.image
-                    new_size = original_size
-                
-                img_array = np.array(img_resized).astype(np.float32) / 255.0
-                img_tensor = torch.from_numpy(img_array).permute(2, 0, 1).float()
-                img_tensor = img_tensor.unsqueeze(0).to(self.device)
-                
-                self.progress.emit(30)
-                
-                # Inference
-                self.model.eval()
-                with torch.no_grad():
-                    enhanced_tensor = self.model(img_tensor)
-                
-                self.progress.emit(70)
-                
-                # Postprocess
-                enhanced_array = enhanced_tensor.squeeze(0).permute(1, 2, 0).detach().cpu().numpy()
-                enhanced_array = np.clip(enhanced_array, 0, 1)
-                enhanced_array = (enhanced_array * 255).astype(np.uint8)
-                
-                # Resize back to original size if needed
-                if new_size != original_size:
-                    enhanced_pil = Image.fromarray(enhanced_array)
-                    enhanced_pil = enhanced_pil.resize(original_size, Image.LANCZOS)
-                    enhanced_array = np.array(enhanced_pil)
-                
-                # Ensure minimum delay
-                elapsed = time.time() - start_time
-                if elapsed < min_delay:
-                    remaining = min_delay - elapsed
-                    self.progress.emit(90)
-                    time.sleep(remaining)
                 
                 self.progress.emit(100)
                 self.finished.emit(enhanced_array)
@@ -169,13 +184,6 @@ class EnhancementThread(QThread):
                 self.progress.emit(30)
                 
                 enhanced = enhance_image(self.image, method=algo_method)
-                
-                # Ensure minimum delay
-                elapsed = time.time() - start_time
-                if elapsed < min_delay:
-                    remaining = min_delay - elapsed
-                    self.progress.emit(90)
-                    time.sleep(remaining)
                 
                 self.progress.emit(100)
                 self.finished.emit(enhanced)
@@ -193,6 +201,7 @@ class MainWindow(QMainWindow):
         self.enhanced_image = None
         self.model = None
         self.device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+        self.advanced_processor = None  # Lazy initialization
         
         self.init_ui()
         self.load_model_if_available()
@@ -200,24 +209,46 @@ class MainWindow(QMainWindow):
     def init_ui(self):
         """Initialize the user interface"""
         self.setWindowTitle("AI-Based Underwater Image Enhancement System for Increased Maritime Security")
-        self.setGeometry(100, 100, 1400, 900)
+        self.setGeometry(100, 100, 1600, 1000)
+        
+        # Set application-wide style
+        self.setStyleSheet("""
+            QMainWindow {
+                background-color: #f5f7fa;
+            }
+            QWidget {
+                font-family: 'Segoe UI', Arial, sans-serif;
+            }
+        """)
         
         # Central widget
         central_widget = QWidget()
         self.setCentralWidget(central_widget)
+        central_widget.setStyleSheet("background-color: #f5f7fa;")
         
         # Main layout
         main_layout = QVBoxLayout()
+        main_layout.setSpacing(15)
+        main_layout.setContentsMargins(20, 20, 20, 20)
         central_widget.setLayout(main_layout)
         
-        # Title
-        title_label = QLabel("AI-Based Underwater Image Enhancement System")
+        # Title with gradient effect
+        title_label = QLabel("🌊 AI-Based Underwater Image Enhancement System")
         title_font = QFont()
-        title_font.setPointSize(16)
+        title_font.setPointSize(20)
         title_font.setBold(True)
         title_label.setFont(title_font)
         title_label.setAlignment(Qt.AlignCenter)
-        title_label.setStyleSheet("padding: 10px; background-color: #2c3e50; color: white; border-radius: 5px;")
+        title_label.setStyleSheet("""
+            QLabel {
+                padding: 20px;
+                background: qlineargradient(x1:0, y1:0, x2:1, y2:0,
+                    stop:0 #1e3c72, stop:1 #2a5298);
+                color: white;
+                border-radius: 10px;
+                border: none;
+            }
+        """)
         main_layout.addWidget(title_label)
         
         # Control panel
@@ -228,33 +259,54 @@ class MainWindow(QMainWindow):
         image_area = self.create_image_area()
         main_layout.addWidget(image_area, stretch=1)
         
-        # Status bar
-        self.statusBar().showMessage("Ready - Please upload an image to begin")
+        # Status bar with styling
+        self.statusBar().setStyleSheet("""
+            QStatusBar {
+                background-color: white;
+                color: #2c3e50;
+                border-top: 1px solid #e0e0e0;
+                font-size: 12px;
+            }
+        """)
+        self.statusBar().showMessage("✅ Ready - Please upload an image to begin")
     
     def create_control_panel(self):
         """Create the control panel with buttons and dropdown"""
         panel = QWidget()
+        panel.setStyleSheet("""
+            QWidget {
+                background-color: white;
+                border-radius: 12px;
+                padding: 15px;
+            }
+        """)
         layout = QHBoxLayout()
+        layout.setSpacing(15)
+        layout.setContentsMargins(15, 15, 15, 15)
         panel.setLayout(layout)
         
         # Upload button
         self.upload_btn = QPushButton("📁 Upload Image")
-        self.upload_btn.setMinimumHeight(40)
+        self.upload_btn.setMinimumHeight(50)
+        self.upload_btn.setMinimumWidth(150)
         self.upload_btn.setStyleSheet("""
             QPushButton {
-                background-color: #3498db;
+                background: qlineargradient(x1:0, y1:0, x2:0, y2:1,
+                    stop:0 #4facfe, stop:1 #00f2fe);
                 color: white;
                 border: none;
-                border-radius: 5px;
-                padding: 10px;
-                font-size: 12px;
+                border-radius: 8px;
+                padding: 12px 20px;
+                font-size: 14px;
                 font-weight: bold;
             }
             QPushButton:hover {
-                background-color: #2980b9;
+                background: qlineargradient(x1:0, y1:0, x2:0, y2:1,
+                    stop:0 #3d8bfe, stop:1 #00d9fe);
             }
             QPushButton:pressed {
-                background-color: #21618c;
+                background: qlineargradient(x1:0, y1:0, x2:0, y2:1,
+                    stop:0 #2e7bfe, stop:1 #00c0fe);
             }
         """)
         self.upload_btn.clicked.connect(self.upload_image)
@@ -262,7 +314,14 @@ class MainWindow(QMainWindow):
         
         # Enhancement method dropdown
         method_label = QLabel("Enhancement Mode:")
-        method_label.setStyleSheet("font-weight: bold; padding: 5px;")
+        method_label.setStyleSheet("""
+            QLabel {
+                font-weight: bold;
+                font-size: 14px;
+                color: #2c3e50;
+                padding: 5px;
+            }
+        """)
         layout.addWidget(method_label)
         
         self.method_combo = QComboBox()
@@ -272,43 +331,70 @@ class MainWindow(QMainWindow):
             "White Balance + Color Correction",
             "Deep Learning Enhancement"
         ])
-        self.method_combo.setMinimumHeight(40)
+        self.method_combo.setMinimumHeight(50)
+        self.method_combo.setMinimumWidth(250)
         self.method_combo.setStyleSheet("""
             QComboBox {
-                padding: 5px;
-                border: 2px solid #bdc3c7;
-                border-radius: 5px;
-                font-size: 12px;
+                padding: 10px 15px;
+                border: 2px solid #e0e0e0;
+                border-radius: 8px;
+                font-size: 14px;
+                background-color: white;
+                color: #2c3e50;
             }
             QComboBox:hover {
-                border-color: #3498db;
+                border-color: #4facfe;
+                background-color: #f8f9fa;
+            }
+            QComboBox::drop-down {
+                border: none;
+                width: 30px;
+            }
+            QComboBox::down-arrow {
+                image: none;
+                border-left: 5px solid transparent;
+                border-right: 5px solid transparent;
+                border-top: 6px solid #2c3e50;
+                width: 0;
+                height: 0;
+            }
+            QComboBox QAbstractItemView {
+                border: 2px solid #4facfe;
+                border-radius: 8px;
+                background-color: white;
+                selection-background-color: #e3f2fd;
+                selection-color: #1976d2;
             }
         """)
         layout.addWidget(self.method_combo)
         
         # Enhance button
         self.enhance_btn = QPushButton("✨ Enhance Image")
-        self.enhance_btn.setMinimumHeight(40)
+        self.enhance_btn.setMinimumHeight(50)
+        self.enhance_btn.setMinimumWidth(180)
         self.enhance_btn.setEnabled(False)
         self.enhance_btn.setStyleSheet("""
             QPushButton {
-                background-color: #27ae60;
+                background: qlineargradient(x1:0, y1:0, x2:0, y2:1,
+                    stop:0 #56ab2f, stop:1 #a8e063);
                 color: white;
                 border: none;
-                border-radius: 5px;
-                padding: 10px;
-                font-size: 12px;
+                border-radius: 8px;
+                padding: 12px 20px;
+                font-size: 14px;
                 font-weight: bold;
             }
             QPushButton:hover {
-                background-color: #229954;
+                background: qlineargradient(x1:0, y1:0, x2:0, y2:1,
+                    stop:0 #4a9a26, stop:1 #96d055);
             }
             QPushButton:pressed {
-                background-color: #1e8449;
+                background: qlineargradient(x1:0, y1:0, x2:0, y2:1,
+                    stop:0 #3e881f, stop:1 #84c047);
             }
             QPushButton:disabled {
-                background-color: #95a5a6;
-                color: #7f8c8d;
+                background-color: #e0e0e0;
+                color: #9e9e9e;
             }
         """)
         self.enhance_btn.clicked.connect(self.enhance_image)
@@ -316,27 +402,31 @@ class MainWindow(QMainWindow):
         
         # Save button
         self.save_btn = QPushButton("💾 Save Enhanced Image")
-        self.save_btn.setMinimumHeight(40)
+        self.save_btn.setMinimumHeight(50)
+        self.save_btn.setMinimumWidth(200)
         self.save_btn.setEnabled(False)
         self.save_btn.setStyleSheet("""
             QPushButton {
-                background-color: #e67e22;
+                background: qlineargradient(x1:0, y1:0, x2:0, y2:1,
+                    stop:0 #f093fb, stop:1 #f5576c);
                 color: white;
                 border: none;
-                border-radius: 5px;
-                padding: 10px;
-                font-size: 12px;
+                border-radius: 8px;
+                padding: 12px 20px;
+                font-size: 14px;
                 font-weight: bold;
             }
             QPushButton:hover {
-                background-color: #d35400;
+                background: qlineargradient(x1:0, y1:0, x2:0, y2:1,
+                    stop:0 #e082f0, stop:1 #e4465b);
             }
             QPushButton:pressed {
-                background-color: #ba4a00;
+                background: qlineargradient(x1:0, y1:0, x2:0, y2:1,
+                    stop:0 #d071e5, stop:1 #d33550);
             }
             QPushButton:disabled {
-                background-color: #95a5a6;
-                color: #7f8c8d;
+                background-color: #e0e0e0;
+                color: #9e9e9e;
             }
         """)
         self.save_btn.clicked.connect(self.save_image)
@@ -352,51 +442,91 @@ class MainWindow(QMainWindow):
         
         # Original image panel
         original_panel = QWidget()
+        original_panel.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         original_layout = QVBoxLayout()
+        original_layout.setContentsMargins(0, 0, 0, 0)
+        original_layout.setSpacing(0)
         original_panel.setLayout(original_layout)
         
-        original_label = QLabel("Original Image")
+        original_label = QLabel("📷 Original Image")
         original_label.setAlignment(Qt.AlignCenter)
-        original_label.setStyleSheet("font-weight: bold; font-size: 14px; padding: 5px;")
+        original_label.setStyleSheet("""
+            QLabel {
+                font-weight: bold;
+                font-size: 16px;
+                color: #2c3e50;
+                padding: 12px;
+                background-color: white;
+                border-radius: 8px 8px 0 0;
+                border-bottom: 3px solid #4facfe;
+            }
+        """)
         original_layout.addWidget(original_label)
         
         self.original_display = QLabel()
         self.original_display.setAlignment(Qt.AlignCenter)
         self.original_display.setMinimumSize(600, 400)
-        self.original_display.setStyleSheet("border: 2px solid #bdc3c7; background-color: #ecf0f1;")
-        self.original_display.setText("No image loaded")
-        original_layout.addWidget(self.original_display)
+        self.original_display.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        self.original_display.setStyleSheet("""
+            QLabel {
+                border: 2px solid #e0e0e0;
+                border-radius: 0 0 8px 8px;
+                background: qlineargradient(x1:0, y1:0, x2:0, y2:1,
+                    stop:0 #f8f9fa, stop:1 #e9ecef);
+                color: #6c757d;
+                font-size: 14px;
+            }
+        """)
+        self.original_display.setText("No image loaded\n\nClick 'Upload Image' to begin")
+        original_layout.addWidget(self.original_display, stretch=1)
         
         # Enhanced image panel
         enhanced_panel = QWidget()
         enhanced_layout = QVBoxLayout()
         enhanced_panel.setLayout(enhanced_layout)
         
-        enhanced_label = QLabel("Enhanced Image")
+        enhanced_label = QLabel("✨ Enhanced Image")
         enhanced_label.setAlignment(Qt.AlignCenter)
-        enhanced_label.setStyleSheet("font-weight: bold; font-size: 14px; padding: 5px;")
+        enhanced_label.setStyleSheet("""
+            QLabel {
+                font-weight: bold;
+                font-size: 16px;
+                color: #2c3e50;
+                padding: 12px;
+                background-color: white;
+                border-radius: 8px 8px 0 0;
+                border-bottom: 3px solid #56ab2f;
+            }
+        """)
         enhanced_layout.addWidget(enhanced_label)
-        
-        # Container for enhanced image with loading spinner
-        enhanced_container = QWidget()
-        enhanced_container_layout = QVBoxLayout()
-        enhanced_container_layout.setContentsMargins(0, 0, 0, 0)
-        enhanced_container.setLayout(enhanced_container_layout)
         
         # Container for enhanced image with loading spinner overlay
         enhanced_container = QWidget()
+        enhanced_container.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         enhanced_container_layout = QVBoxLayout()
         enhanced_container_layout.setContentsMargins(0, 0, 0, 0)
+        enhanced_container_layout.setSpacing(0)
         enhanced_container.setLayout(enhanced_container_layout)
         
         # Stacked widget to overlay spinner on image
         self.enhanced_stack = QStackedWidget()
+        self.enhanced_stack.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         
         self.enhanced_display = QLabel()
         self.enhanced_display.setAlignment(Qt.AlignCenter)
         self.enhanced_display.setMinimumSize(600, 400)
-        self.enhanced_display.setStyleSheet("border: 2px solid #bdc3c7; background-color: #ecf0f1;")
-        self.enhanced_display.setText("Enhanced image will appear here")
+        self.enhanced_display.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        self.enhanced_display.setStyleSheet("""
+            QLabel {
+                border: 2px solid #e0e0e0;
+                border-radius: 0 0 8px 8px;
+                background: qlineargradient(x1:0, y1:0, x2:0, y2:1,
+                    stop:0 #f8f9fa, stop:1 #e9ecef);
+                color: #6c757d;
+                font-size: 14px;
+            }
+        """)
+        self.enhanced_display.setText("Enhanced image will appear here\n\nSelect an enhancement method and click 'Enhance Image'")
         self.enhanced_stack.addWidget(self.enhanced_display)
         
         # Loading spinner overlay widget
@@ -404,16 +534,29 @@ class MainWindow(QMainWindow):
         spinner_layout = QVBoxLayout()
         spinner_layout.setContentsMargins(0, 0, 0, 0)
         spinner_widget.setLayout(spinner_layout)
-        spinner_widget.setStyleSheet("background-color: rgba(236, 240, 241, 220);")
+        spinner_widget.setStyleSheet("""
+            QWidget {
+                background-color: rgba(255, 255, 255, 240);
+                border-radius: 0 0 8px 8px;
+            }
+        """)
         
         self.loading_spinner = LoadingSpinner()
-        self.loading_spinner.setMinimumSize(100, 100)
+        self.loading_spinner.setMinimumSize(120, 120)
         self.loading_spinner.setVisible(False)
         spinner_layout.addWidget(self.loading_spinner, alignment=Qt.AlignCenter)
         
-        loading_label = QLabel("Processing...")
+        loading_label = QLabel("🔄 Processing...\nPlease wait")
         loading_label.setAlignment(Qt.AlignCenter)
-        loading_label.setStyleSheet("font-size: 16px; font-weight: bold; color: #2c3e50; padding: 10px;")
+        loading_label.setStyleSheet("""
+            QLabel {
+                font-size: 18px;
+                font-weight: bold;
+                color: #2c3e50;
+                padding: 15px;
+                background-color: transparent;
+            }
+        """)
         loading_label.setVisible(False)
         self.loading_label = loading_label
         spinner_layout.addWidget(loading_label, alignment=Qt.AlignCenter)
@@ -426,21 +569,29 @@ class MainWindow(QMainWindow):
         
         splitter.addWidget(original_panel)
         splitter.addWidget(enhanced_panel)
+        # Ensure equal sizes - set equal stretch factors
         splitter.setSizes([1, 1])
+        splitter.setStretchFactor(0, 1)
+        splitter.setStretchFactor(1, 1)
         
         # Progress bar
         self.progress_bar = QProgressBar()
         self.progress_bar.setVisible(False)
+        self.progress_bar.setMinimumHeight(30)
         self.progress_bar.setStyleSheet("""
             QProgressBar {
-                border: 2px solid #bdc3c7;
-                border-radius: 5px;
+                border: 2px solid #e0e0e0;
+                border-radius: 15px;
                 text-align: center;
-                height: 25px;
+                background-color: #f5f5f5;
+                font-size: 12px;
+                font-weight: bold;
+                color: #2c3e50;
             }
             QProgressBar::chunk {
-                background-color: #3498db;
-                border-radius: 3px;
+                background: qlineargradient(x1:0, y1:0, x2:1, y2:0,
+                    stop:0 #4facfe, stop:1 #00f2fe);
+                border-radius: 13px;
             }
         """)
         
@@ -607,19 +758,41 @@ class MainWindow(QMainWindow):
         # Get selected method
         method = self.method_combo.currentText()
         
-        # Check if deep learning is selected but model not available
-        if method == 'Deep Learning Enhancement' and self.model is None:
-            reply = QMessageBox.question(
-                self,
-                "Model Not Available",
-                "Deep Learning model not found. Would you like to use White Balance + Color Correction instead?",
-                QMessageBox.Yes | QMessageBox.No
-            )
-            if reply == QMessageBox.Yes:
-                method = 'White Balance + Color Correction'
-                self.method_combo.setCurrentText(method)
+        # Check if deep learning is selected - advanced processor will be initialized lazily
+        if method == 'Deep Learning Enhancement':
+            if not torch.cuda.is_available():
+                # Check if it's a PyTorch installation issue
+                reply = QMessageBox.warning(
+                    self,
+                    "GPU Not Available",
+                    "CUDA GPU not detected. This may be because:\n\n"
+                    "1. PyTorch was installed without CUDA support (CPU-only)\n"
+                    "2. NVIDIA drivers or CUDA toolkit not installed\n\n"
+                    "Options:\n"
+                    "• Install PyTorch with CUDA: pip install torch torchvision --index-url https://download.pytorch.org/whl/cu118\n"
+                    "• Continue with CPU (very slow, not recommended)\n"
+                    "• Use White Balance + Color Correction instead\n\n"
+                    "Would you like to continue with CPU processing (very slow)?",
+                    QMessageBox.Yes | QMessageBox.No
+                )
+                if reply == QMessageBox.No:
+                    reply2 = QMessageBox.question(
+                        self,
+                        "Use Alternative Method",
+                        "Would you like to use White Balance + Color Correction instead?",
+                        QMessageBox.Yes | QMessageBox.No
+                    )
+                    if reply2 == QMessageBox.Yes:
+                        method = 'White Balance + Color Correction'
+                        self.method_combo.setCurrentText(method)
+                    else:
+                        return
+                else:
+                    # Allow CPU processing but warn about speed
+                    self.statusBar().showMessage("WARNING: Using CPU - processing will be very slow. Consider installing PyTorch with CUDA support.")
             else:
-                return
+                # Show info about advanced processing
+                self.statusBar().showMessage("Initializing advanced GPU enhancement model... This may take a moment.")
         
         # Disable buttons during processing
         self.enhance_btn.setEnabled(False)
@@ -640,7 +813,8 @@ class MainWindow(QMainWindow):
             self.original_image,
             method,
             self.model,
-            self.device
+            self.device,
+            self.advanced_processor
         )
         self.enhancement_thread.finished.connect(self.on_enhancement_finished)
         self.enhancement_thread.error.connect(self.on_enhancement_error)
@@ -655,6 +829,10 @@ class MainWindow(QMainWindow):
         self.loading_label.setVisible(False)
         self.enhanced_stack.setCurrentIndex(0)  # Show image display
         
+        # Store advanced processor if it was initialized
+        if hasattr(self.enhancement_thread, 'advanced_processor') and self.enhancement_thread.advanced_processor:
+            self.advanced_processor = self.enhancement_thread.advanced_processor
+        
         self.enhanced_image = Image.fromarray(enhanced_array)
         self.display_image(enhanced_array, self.enhanced_display)
         
@@ -665,7 +843,11 @@ class MainWindow(QMainWindow):
         self.progress_bar.setVisible(False)
         
         method = self.method_combo.currentText()
-        self.statusBar().showMessage(f"Enhancement complete using {method}")
+        if method == 'Deep Learning Enhancement':
+            h, w = enhanced_array.shape[:2]
+            self.statusBar().showMessage(f"4K Enhancement complete! Output size: {w}x{h} pixels")
+        else:
+            self.statusBar().showMessage(f"Enhancement complete using {method}")
     
     def on_enhancement_error(self, error_msg):
         """Handle enhancement error"""
